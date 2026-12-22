@@ -6,10 +6,10 @@ import errno
 import ctypes
 import posixpath
 import queue
+import socket
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 import webbrowser
 from io import BytesIO
@@ -1458,7 +1458,6 @@ Write-Output ('RECYCLE_JSON:' + (ConvertTo-Json -InputObject $result -Compress -
                 if chan.recv_ready():
                     data = chan.recv(4096).decode("utf-8", errors="replace")
                     if data:
-                        buffer += data
                         # Per ComfyUI evitiamo di intasare troppo l'output: mostriamo solo righe significative.
                         for line in data.splitlines():
                             clean = line.strip()
@@ -1481,14 +1480,20 @@ Write-Output ('RECYCLE_JSON:' + (ConvertTo-Json -InputObject $result -Compress -
                                 )
                             ):
                                 self.enqueue("output", f"[ComfyUI] {clean}")
-                        if on_url:
+                        if (
+                            on_url
+                            and chan is self.cloudflared_channel
+                            and not self.pending_cloudflare_url
+                            and not self.start_cancel_event.is_set()
+                        ):
+                            buffer += data
                             match = URL_RE.search(buffer)
                             if match:
                                 url = match.group(0)
-                                if url != self.pending_cloudflare_url:
-                                    self.pending_cloudflare_url = url
-                                    self.pending_cloudflare_detected_at = time.time()
-                                    self.enqueue("output", f"Link Cloudflare rilevato, verifica in corso: {url}")
+                                self.pending_cloudflare_detected_at = time.monotonic()
+                                self.pending_cloudflare_url = url
+                                self.enqueue("output", f"Link Cloudflare rilevato, verifica in corso: {url}")
+                                buffer = ""
                 if chan.exit_status_ready():
                     code = chan.recv_exit_status()
                     self.enqueue("output", f"{title} terminato. Exit code: {code}")
@@ -1583,7 +1588,7 @@ if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}
             self.enqueue("output", "ATTENZIONE: non sono riuscito a chiudere completamente cloudflared.")
         return code == 0 and "CLOUDFLARED_REMAINING=0" in (out + err)
 
-    def start_verified_cloudflare(self, attempts=3, timeout_per_attempt=120):
+    def start_verified_cloudflare(self, attempts=3, url_timeout_seconds=120, link_timeout_seconds=15 * 60):
         for attempt in range(1, attempts + 1):
             if self.start_cancel_event.is_set():
                 return False
@@ -1599,20 +1604,29 @@ if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}
                 "if (Test-Path -LiteralPath $installed -PathType Leaf) { $exe = $installed } }; "
                 "& $exe tunnel --url http://127.0.0.1:8188"
             )
-            self.start_long_running_command(
+            channel = self.start_long_running_command(
                 command,
                 "AVVIA CLOUDFLARED",
                 "cloudflared_channel",
                 on_url=True,
                 display_command=f"{self.cloudflared_exe} tunnel --url http://127.0.0.1:8188",
             )
-            if self.wait_for_link_in_memory(timeout_seconds=timeout_per_attempt):
+            if self.wait_for_cloudflare_link(channel, url_timeout_seconds, link_timeout_seconds):
                 return True
             if self.start_cancel_event.is_set():
                 return False
-            self.enqueue("output", f"Tunnel Cloudflare non raggiungibile al tentativo {attempt}: lo chiudo e riprovo.")
-            self.stop_cloudflared_only()
-            time.sleep(2)
+            link_timed_out = (
+                self.pending_cloudflare_url
+                and channel is self.cloudflared_channel
+                and not channel.exit_status_ready()
+            )
+            if not self.stop_cloudflared_only():
+                return False
+            if link_timed_out or attempt == attempts:
+                return False
+            self.enqueue("output", "Riavvio cloudflared dopo l'interruzione o la mancata assegnazione del link.")
+            if self.start_cancel_event.wait(2):
+                return False
         return False
 
     def stop_comfyui(self):
@@ -1728,9 +1742,9 @@ if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}
             if self.start_cancel_event.is_set():
                 return
 
-            if not self.start_verified_cloudflare(attempts=3, timeout_per_attempt=120):
+            if not self.start_verified_cloudflare():
                 if not self.start_cancel_event.is_set():
-                    self.enqueue("output", "ERRORE: cloudflared non ha generato un link pubblico funzionante entro il timeout.")
+                    self.enqueue("output", "Il link pubblico Cloudflare non è diventato raggiungibile.")
         except Exception as e:
             if not self.start_cancel_event.is_set():
                 self.enqueue("output", f"Errore avvio: {e}")
@@ -1759,48 +1773,65 @@ if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}
             time.sleep(5)
         return False
 
-    def wait_for_link_in_memory(self, timeout_seconds=180):
+    def wait_for_cloudflare_link(self, channel, url_timeout_seconds, link_timeout_seconds):
         self.enqueue("output", "Attendo e verifico il link trycloudflare...")
-        start = time.time()
-        while time.time() - start < timeout_seconds:
-            if self.start_cancel_event.is_set():
-                return False
+        url_deadline = time.monotonic() + url_timeout_seconds
+        last_error = None
+        while not self.start_cancel_event.is_set() and channel is self.cloudflared_channel:
+            if channel.exit_status_ready():
+                break
+            now = time.monotonic()
             candidate = self.pending_cloudflare_url
-            dns_settle_time_elapsed = time.time() - self.pending_cloudflare_detected_at >= 8
-            if candidate and dns_settle_time_elapsed and self.cloudflare_url_is_ready(candidate):
+            if not candidate:
+                if now >= url_deadline:
+                    self.enqueue("output", "cloudflared non ha assegnato un URL entro il timeout.")
+                    break
+                self.start_cancel_event.wait(1)
+                continue
+
+            detected_at = self.pending_cloudflare_detected_at
+            link_deadline = detected_at + link_timeout_seconds
+            if now >= link_deadline:
+                self.enqueue("output", "Verifica dell'indirizzo Cloudflare scaduta.")
+                break
+            if now < detected_at + 8:
+                self.start_cancel_event.wait(1)
+                continue
+
+            error = self.cloudflare_link_error(candidate)
+            if (
+                self.start_cancel_event.is_set()
+                or channel is not self.cloudflared_channel
+                or channel.exit_status_ready()
+            ):
+                break
+            if error is None:
                 self.enqueue("link", candidate)
                 self.enqueue("output", f"OK: link Cloudflare raggiungibile: {candidate}")
                 return True
-            ch = self.cloudflared_channel
-            if ch is not None and ch.exit_status_ready():
-                return False
-            time.sleep(2)
+            if error != last_error:
+                self.enqueue("output", error)
+                last_error = error
+            remaining = max(0, link_deadline - time.monotonic())
+            self.start_cancel_event.wait(min(5, remaining))
         return False
 
-    def cloudflare_url_is_ready(self, url):
+    def cloudflare_link_error(self, url):
+        request = urllib.request.Request(url, headers={"User-Agent": "ComfyUI-Remote-Manager/1.0"})
         try:
-            hostname = urllib.parse.urlparse(url).hostname
-            if not hostname:
-                return False
-            query = urllib.parse.urlencode({"name": hostname, "type": "A"})
-            dns_request = urllib.request.Request(
-                f"https://cloudflare-dns.com/dns-query?{query}",
-                headers={"Accept": "application/dns-json", "User-Agent": "ComfyUI-Remote-Manager/1.0"},
-            )
-            with urllib.request.urlopen(dns_request, timeout=8) as dns_response:
-                dns_result = json.loads(dns_response.read().decode("utf-8", errors="replace"))
-            has_address = dns_result.get("Status") == 0 and any(
-                answer.get("type") in (1, 28) for answer in dns_result.get("Answer", [])
-            )
-            if not has_address:
-                return False
-
-            request = urllib.request.Request(url, headers={"User-Agent": "ComfyUI-Remote-Manager/1.0"})
             with urllib.request.urlopen(request, timeout=8) as response:
                 response.read(1)
-                return 200 <= response.status < 400
-        except (urllib.error.URLError, TimeoutError, OSError):
-            return False
+                if 200 <= response.status < 400:
+                    return None
+                return f"Il link Cloudflare ha risposto con HTTP {response.status}."
+        except urllib.error.HTTPError as error:
+            error.close()
+            return f"Il link Cloudflare ha risposto con HTTP {error.code}."
+        except OSError as error:
+            reason = getattr(error, "reason", error)
+            if isinstance(reason, socket.gaierror):
+                return f"Risoluzione DNS del link Cloudflare in attesa ({reason})."
+            return f"Connessione HTTPS al link Cloudflare non riuscita ({reason})."
 
     # -----------------------------------------------------
     # FILE BROWSER
