@@ -2,7 +2,7 @@
 
 <img src="assets/branding/comfyui-remote-manager.png" width="112" height="112" alt="ComfyUI Remote Manager logo">
 
-ComfyUI Remote Manager is a Windows desktop app for running and managing ComfyUI Portable on another computer. The **PC Server** hosts ComfyUI; the **PC Client** runs this app. They connect through Tailscale and SSH. Starting ComfyUI also starts a Cloudflare Quick Tunnel and displays its public link in the app.
+ComfyUI Remote Manager is a Windows desktop app for running and managing ComfyUI Portable on another computer. The **PC Server** hosts ComfyUI; the **PC Client** runs this app. They connect through Tailscale and SSH. When ComfyUI is running, the app displays a direct link over Tailscale. Starting ComfyUI also starts a Cloudflare Quick Tunnel for public access.
 
 Both installers and the app support English and Italian. Each installer asks for a language before setup begins, with English selected by default. The PC Client installer sets the app's initial language to your selection. In the app, change **Language** in the left sidebar; the choice is saved immediately for future launches. When running the app directly without an installer or saved preference, English is the default.
 
@@ -50,7 +50,7 @@ Install ComfyUI Windows Portable and use a Windows account with a password for S
 
 ## Features
 
-- **Remote control:** Check, start, stop and update ComfyUI. Open its public Cloudflare link in the browser.
+- **Remote control:** Check, start, stop and update ComfyUI. Open it in the browser through the direct link, or copy its public Cloudflare link when it is ready. New public links can take several minutes to become reachable.
 - **Files:** Browse PC Server over SFTP, manage files and models, edit text, or download from a URL directly to PC Server.
 - **Terminal:** Use PowerShell over SSH with the active Windows keyboard layout on PC Client.
 - **Change folder or user:** Edit **ComfyUI Portable folder** and **Startup batch file** as needed, then select **Save folder and batch file**. If the Windows account changes, update **User** and reconnect.

@@ -4,6 +4,7 @@ import json
 import base64
 import errno
 import ctypes
+import http.client
 import posixpath
 import queue
 import socket
@@ -195,6 +196,8 @@ class ComfyRemoteManager:
         self.comfy_status = "unknown"  # unknown, stopped, starting, updating, running, stopping
         self.current_remote_path = "/"
         self.current_link = ""
+        self.public_link = ""
+        self.connected_host = ""
         self.remote_clipboard = None
         self.comfy_channel = None
         self.cloudflared_channel = None
@@ -821,11 +824,11 @@ Write-Output ('RECYCLE_JSON:' + (ConvertTo-Json -InputObject $result -Compress -
         self.status_label.pack(side="left")
         self.draw_status_dot("#6b7280")
 
-        link_panel = self.panel(remote_controls, "Link Cloudflare")
+        link_panel = self.panel(remote_controls, "Link ComfyUI")
         link_panel.pack(side="left", fill="x", expand=True, padx=(4, 0))
         lr = tk.Frame(link_panel, bg=PANEL)
         lr.pack(fill="x")
-        self.link_label = tk.Label(lr, textvariable=self.link_var, bg=INPUT_BG, fg="#58a6ff",
+        self.link_label = tk.Label(lr, textvariable=self.link_var, width=1, bg=INPUT_BG, fg="#58a6ff",
                                    anchor="w", padx=8, pady=7, cursor="hand2", font=("Segoe UI", 9, "underline"))
         self.link_label.pack(side="left", fill="x", expand=True)
         self.link_label.bind("<Button-1>", lambda _e: self.open_link())
@@ -833,6 +836,9 @@ Write-Output ('RECYCLE_JSON:' + (ConvertTo-Json -InputObject $result -Compress -
         self.btn_open_link.pack(side="left", padx=(6, 3))
         self.btn_copy_link = self.make_button(lr, "Copia", self.copy_link, "#303a49", "#3b4658", width=6)
         self.btn_copy_link.pack(side="left", padx=(3, 0))
+        self.btn_copy_public_link = self.make_button(lr, "Copia link pubblico", self.copy_public_link,
+                                                     "#303a49", "#3b4658")
+        self.btn_copy_public_link.pack(side="left", padx=(6, 0))
 
         main = tk.PanedWindow(
             content,
@@ -1096,6 +1102,7 @@ Write-Output ('RECYCLE_JSON:' + (ConvertTo-Json -InputObject $result -Compress -
         has_link = bool(self.current_link)
         self.set_button_enabled(self.btn_open_link, has_link)
         self.set_button_enabled(self.btn_copy_link, has_link)
+        self.set_button_enabled(self.btn_copy_public_link, bool(self.public_link))
 
     def enqueue(self, kind, *args):
         self.ui_queue.put((kind, args))
@@ -1122,6 +1129,11 @@ Write-Output ('RECYCLE_JSON:' + (ConvertTo-Json -InputObject $result -Compress -
                 elif kind == "link":
                     self.current_link = args[0]
                     self.link_var.set(args[0] if args[0] else "Nessun link disponibile")
+                    if not args[0]:
+                        self.public_link = ""
+                    self.update_buttons()
+                elif kind == "public_link":
+                    self.public_link = args[0]
                     self.update_buttons()
                 elif kind == "tree":
                     self.populate_tree(args[0])
@@ -1221,6 +1233,7 @@ Write-Output ('RECYCLE_JSON:' + (ConvertTo-Json -InputObject $result -Compress -
             sftp = client.open_sftp()
             self.client = client
             self.sftp = sftp
+            self.connected_host = host
             self.connected = True
             remote_home, remote_desktop = self.discover_remote_folders()
             self.enqueue("remote_home", remote_home, remote_desktop)
@@ -1298,6 +1311,7 @@ Write-Output ('RECYCLE_JSON:' + (ConvertTo-Json -InputObject $result -Compress -
         self.thumbnail_generation += 1
         self.thumbnail_cache.clear()
         self.current_link = ""
+        self.public_link = ""
         self.pending_cloudflare_url = ""
         self.pending_cloudflare_detected_at = 0.0
         self.link_var.set("Nessun link disponibile")
@@ -1535,6 +1549,8 @@ Write-Output ('RECYCLE_JSON:' + (ConvertTo-Json -InputObject $result -Compress -
         try:
             running = self.remote_is_comfy_running()
             self.enqueue("status", "running" if running else "stopped")
+            if running:
+                self.publish_direct_link()
         except Exception:
             self.enqueue("status", "unknown")
 
@@ -1588,10 +1604,47 @@ if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}
             self.enqueue("output", "ATTENZIONE: non sono riuscito a chiudere completamente cloudflared.")
         return code == 0 and "CLOUDFLARED_REMAINING=0" in (out + err)
 
-    def start_verified_cloudflare(self, attempts=3, url_timeout_seconds=120, link_timeout_seconds=15 * 60):
+    def direct_comfy_url(self):
+        host = self.connected_host
+        if ":" in host:
+            host = f"[{host}]"
+        return f"http://{host}:{COMFY_PORT}"
+
+    def publish_direct_link(self):
+        """Mostra il link diretto (es. via Tailscale) se ComfyUI risponde a questo PC."""
+        url = self.direct_comfy_url()
+        try:
+            with urllib.request.urlopen(f"{url}/system_stats", timeout=5) as response:
+                response.read(1)
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            self.enqueue("output", f"Accesso diretto a {url} non disponibile: {error}")
+            return False
+        self.enqueue("link", url)
+        self.enqueue("output", f"OK: ComfyUI raggiungibile direttamente: {url}")
+        return True
+
+    def _cloudflare_thread(self, cancel, direct_available):
+        try:
+            url = self.start_verified_cloudflare(cancel)
+        except Exception as e:
+            if not cancel.is_set():
+                self.enqueue("output", f"Errore tunnel Cloudflare: {e}")
+            return
+        if cancel.is_set():
+            return
+        if not url:
+            self.enqueue("output", "Il link pubblico Cloudflare non è diventato raggiungibile.")
+            return
+        self.enqueue("public_link", url)
+        if not direct_available:
+            self.enqueue("link", url)
+
+    def start_verified_cloudflare(self, cancel=None, attempts=3, url_timeout_seconds=120, link_timeout_seconds=15 * 60):
+        """Restituisce il link pubblico verificato, oppure una stringa vuota."""
+        cancel = cancel or self.start_cancel_event
         for attempt in range(1, attempts + 1):
-            if self.start_cancel_event.is_set():
-                return False
+            if cancel.is_set():
+                return ""
             self.pending_cloudflare_url = ""
             self.pending_cloudflare_detected_at = 0.0
             self.enqueue("output", f"Avvio Cloudflare: tentativo {attempt}/{attempts}...")
@@ -1611,23 +1664,24 @@ if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}
                 on_url=True,
                 display_command=f"{self.cloudflared_exe} tunnel --url http://127.0.0.1:8188",
             )
-            if self.wait_for_cloudflare_link(channel, url_timeout_seconds, link_timeout_seconds):
-                return True
-            if self.start_cancel_event.is_set():
-                return False
+            url = self.wait_for_cloudflare_link(channel, cancel, url_timeout_seconds, link_timeout_seconds)
+            if url:
+                return url
+            if cancel.is_set():
+                return ""
             link_timed_out = (
                 self.pending_cloudflare_url
                 and channel is self.cloudflared_channel
                 and not channel.exit_status_ready()
             )
             if not self.stop_cloudflared_only():
-                return False
+                return ""
             if link_timed_out or attempt == attempts:
-                return False
+                return ""
             self.enqueue("output", "Riavvio cloudflared dopo l'interruzione o la mancata assegnazione del link.")
-            if self.start_cancel_event.wait(2):
-                return False
-        return False
+            if cancel.wait(2):
+                return ""
+        return ""
 
     def stop_comfyui(self):
         if not self.ensure_connected():
@@ -1697,7 +1751,9 @@ if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}
     def start_comfyui(self):
         if not self.ensure_connected():
             return
-        self.start_cancel_event.clear()
+        # Ogni avvio ha il proprio evento: un'attesa Cloudflare annullata non può ripartire.
+        self.start_cancel_event.set()
+        self.start_cancel_event = threading.Event()
         self.stop_in_progress_event.clear()
         self.pending_cloudflare_url = ""
         self.pending_cloudflare_detected_at = 0.0
@@ -1739,12 +1795,18 @@ if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}
                     return
                 self.enqueue("status", "running")
 
-            if self.start_cancel_event.is_set():
+            cancel = self.start_cancel_event
+            if cancel.is_set():
                 return
 
-            if not self.start_verified_cloudflare():
-                if not self.start_cancel_event.is_set():
-                    self.enqueue("output", "Il link pubblico Cloudflare non è diventato raggiungibile.")
+            direct_available = self.publish_direct_link()
+            if cancel.is_set():
+                return
+            threading.Thread(
+                target=self._cloudflare_thread,
+                args=(cancel, direct_available),
+                daemon=True,
+            ).start()
         except Exception as e:
             if not self.start_cancel_event.is_set():
                 self.enqueue("output", f"Errore avvio: {e}")
@@ -1773,11 +1835,11 @@ if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}
             time.sleep(5)
         return False
 
-    def wait_for_cloudflare_link(self, channel, url_timeout_seconds, link_timeout_seconds):
+    def wait_for_cloudflare_link(self, channel, cancel, url_timeout_seconds, link_timeout_seconds):
         self.enqueue("output", "Attendo e verifico il link trycloudflare...")
         url_deadline = time.monotonic() + url_timeout_seconds
         last_error = None
-        while not self.start_cancel_event.is_set() and channel is self.cloudflared_channel:
+        while not cancel.is_set() and channel is self.cloudflared_channel:
             if channel.exit_status_ready():
                 break
             now = time.monotonic()
@@ -1786,7 +1848,7 @@ if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}
                 if now >= url_deadline:
                     self.enqueue("output", "cloudflared non ha assegnato un URL entro il timeout.")
                     break
-                self.start_cancel_event.wait(1)
+                cancel.wait(1)
                 continue
 
             detected_at = self.pending_cloudflare_detected_at
@@ -1795,26 +1857,25 @@ if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}
                 self.enqueue("output", "Verifica dell'indirizzo Cloudflare scaduta.")
                 break
             if now < detected_at + 8:
-                self.start_cancel_event.wait(1)
+                cancel.wait(1)
                 continue
 
             error = self.cloudflare_link_error(candidate)
             if (
-                self.start_cancel_event.is_set()
+                cancel.is_set()
                 or channel is not self.cloudflared_channel
                 or channel.exit_status_ready()
             ):
                 break
             if error is None:
-                self.enqueue("link", candidate)
                 self.enqueue("output", f"OK: link Cloudflare raggiungibile: {candidate}")
-                return True
+                return candidate
             if error != last_error:
                 self.enqueue("output", error)
                 last_error = error
             remaining = max(0, link_deadline - time.monotonic())
-            self.start_cancel_event.wait(min(5, remaining))
-        return False
+            cancel.wait(min(5, remaining))
+        return ""
 
     def cloudflare_link_error(self, url):
         request = urllib.request.Request(url, headers={"User-Agent": "ComfyUI-Remote-Manager/1.0"})
@@ -3508,6 +3569,12 @@ if ($leaf.StartsWith('$R', [System.StringComparison]::OrdinalIgnoreCase)) {{
     def open_link(self):
         if self.current_link:
             webbrowser.open(self.current_link)
+
+    def copy_public_link(self):
+        if self.public_link:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self.public_link)
+            self.append_output("Link pubblico copiato negli appunti.")
 
     def copy_link(self):
         if self.current_link:
